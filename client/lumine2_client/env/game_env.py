@@ -12,13 +12,15 @@ import warnings
 from numbers import Integral
 import threading
 import time
+from typing import Any
 
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 
-from lumine2_client.env import windows_input as inputs
 from lumine2_client.env.action_continuity import Observation
+from lumine2_client.env.backends import (CAPTURE_ALIASES, create_capture_backend,
+                                         create_input_backend, focus_mode_for)
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
@@ -99,7 +101,9 @@ class ActionTimer:
 
 class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
-                 *, stop_event=None, process_name=None):
+                 *, stop_event=None, process_name=None,
+                 capture_backend=None, capture_options=None,
+                 input_backend=None, input_options=None, focus_policy=None):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -122,11 +126,19 @@ class GeneralGameEnv(gym.Env):
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.capture_closed = threading.Event()
         self.capture_error = None
-        self.capture_control = None
+        self.capture_backend_name = capture_backend
+        self.capture_options = dict(capture_options or {})
+        self.input_backend_name = input_backend
+        self.input_options = dict(input_options or {})
+        self.focus_policy = focus_policy
+        self.focus_mode = "enforce"
+        self.capture: Any = None
+        self.input: Any = None
         self.game_hwnd = None
         self.game_pid = None
         self.process_name = process_name
         try:
+            self._init_input()
             self._init_capture()
         except BaseException:
             self.close()
@@ -148,22 +160,29 @@ class GeneralGameEnv(gym.Env):
         if stopped:
             raise KeyboardInterrupt
 
+    def _init_input(self):
+        self.input = create_input_backend(self.input_backend_name, **self.input_options)
+        print(f"Input backend: {getattr(self.input, 'name', self.input_backend_name)}", flush=True)
+
     def _init_capture(self):
-        from windows_capture import WindowsCapture, Frame, InternalCaptureControl
-        capture = WindowsCapture(cursor_capture=True, monitor_index=self.monitor_index)
+        options = dict(self.capture_options)
+        resolved = (self.capture_backend_name or "wgc").strip().lower()
+        resolved = CAPTURE_ALIASES.get(resolved, resolved)
+        if resolved in {"wgc", "dxgi"} and "monitor_index" not in options:
+            options["monitor_index"] = self.monitor_index
+        self.capture = create_capture_backend(self.capture_backend_name, **options)
+        self.focus_mode = focus_mode_for(self.capture, self.focus_policy)
+        describe = getattr(self.capture, "describe", None)
+        print(f"Capture backend: {describe() if describe else self.capture.name}; "
+              f"focus policy: {self.focus_mode}", flush=True)
+        self.capture.start(self._store_frame, self._capture_closed)
 
-        @capture.event
-        def on_frame_arrived(frame: Frame, capture_control: InternalCaptureControl):
-            try:
-                self._store_frame(frame.convert_to_bgr().frame_buffer)
-            except Exception as exc:
-                self._capture_failed(exc)
-
-        @capture.event
-        def on_closed():
-            self.capture_closed.set()
-
-        self.capture_control = capture.start_free_threaded()
+    def _capture_closed(self):
+        """Backend-side close: surface its error, then mirror on_closed()."""
+        error = getattr(self.capture, "error", None)
+        if error is not None and self.capture_error is None:
+            self.capture_error = error
+        self.capture_closed.set()
 
     def _store_frame(self, frame):
         captured_monotonic, captured_at_unix = time.monotonic(), time.time()
@@ -173,11 +192,6 @@ class GeneralGameEnv(gym.Env):
             self.frame_num += 1
             self.frame_captured_monotonic = captured_monotonic
             self.frame_captured_at_unix = captured_at_unix
-
-    def _capture_failed(self, error):
-        self.capture_error = error
-        self.capture_closed.set()
-
 
     def _get_obs(self):
         return self._read_observation()[0]
@@ -301,6 +315,10 @@ class GeneralGameEnv(gym.Env):
 
     def refocus_game_window(self):
         self._check_stop()
+        if self.focus_mode == "off":
+            # External capture (capture card, stream): the operator may alt-tab
+            # freely; nothing in the pipeline depends on the foreground window.
+            return False
         if self.game_hwnd:
             import pywintypes
             import win32gui
@@ -337,6 +355,8 @@ class GeneralGameEnv(gym.Env):
     def _assert_game_focus(self):
         """Allow ten seconds to switch back, with held inputs released."""
         self._check_stop()
+        if self.focus_mode == "off":
+            return False
         if self.game_hwnd:
             import win32gui
             if not win32gui.IsWindow(self.game_hwnd):
@@ -382,6 +402,10 @@ class GeneralGameEnv(gym.Env):
 
     def continuity_focus(self):
         """Identify the focused window without waiting or restoring any input."""
+        if self.focus_mode == "off":
+            # A constant token: external capture stays valid across alt-tabs, and
+            # action continuity compares this value to detect focus changes.
+            return 1
         import win32gui
 
         hwnd = win32gui.GetForegroundWindow()
@@ -433,9 +457,9 @@ class GeneralGameEnv(gym.Env):
 
     def _set_key(self, key, pressed):
         if key in MOUSE_BUTTON_MAPPING:
-            result = inputs.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
+            result = self.input.set_mouse_button(MOUSE_BUTTON_MAPPING[key], pressed)
         else:
-            result = inputs.set_key(key.lower(), pressed)
+            result = self.input.set_key(key.lower(), pressed)
         if result is False or result is None:
             raise RuntimeError(f"Input {'press' if pressed else 'release'} failed for {key!r}")
         return result
@@ -469,12 +493,12 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = inputs.move_mouse(x, y)
+            result = self.input.move_mouse(x, y)
             if result is False or result is None:
                 raise RuntimeError("Input mouse movement failed")
         if wheel:
             self._check_realtime_input()
-            result = inputs.scroll(clicks=int(wheel))
+            result = self.input.scroll(clicks=int(wheel))
             if result is False or result is None:
                 raise RuntimeError("Input mouse wheel failed")
         # Each slice gets its own duration. Scheduler lateness must not abort
@@ -513,6 +537,9 @@ class GeneralGameEnv(gym.Env):
                     self._action_timer.close()
                     self._action_timer = None
         finally:
-            if self.capture_control is not None:
-                self.capture_control.stop()
-                self.capture_control = None
+            if self.capture is not None:
+                self.capture.stop()
+                self.capture = None
+            if self.input is not None:
+                self.input.close()
+                self.input = None

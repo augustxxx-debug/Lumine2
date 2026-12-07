@@ -24,6 +24,34 @@ def parse_args(argv=None):
     parser.add_argument("--start-delay", type=float, default=5,
                         help="Seconds before focusing/controlling the game (default: %(default)s)")
     parser.add_argument("--monitor-index", type=int, default=1)
+    parser.add_argument("--capture-backend", metavar="NAME",
+                        help="Frame source: wgc (default, desktop copy), dxgi (Desktop "
+                             "Duplication), ffmpeg (capture card / stream). Aliases: hdmi, stream.")
+    parser.add_argument("--capture-device", metavar="SPEC",
+                        help="ffmpeg source: capture card name, device index, stream URL "
+                             "(udp://0.0.0.0:5000), or a synthetic source for testing")
+    parser.add_argument("--capture-input-format", default="auto", metavar="FMT",
+                        help="ffmpeg demuxer for --capture-device (dshow, msmf, rtsp, udp, "
+                             "lavfi, avfoundation); default auto")
+    parser.add_argument("--capture-size", metavar="WxH",
+                        help="Resolution to request from the capture device, e.g. 1920x1080")
+    parser.add_argument("--capture-scale", metavar="WxH",
+                        help="Scale captured frames to this size before the model sees them")
+    parser.add_argument("--capture-framerate", type=int, default=60, metavar="FPS")
+    parser.add_argument("--capture-device-index", type=int, default=0, metavar="N",
+                        help="DXGI adapter index for --capture-backend dxgi (laptops with "
+                             "hybrid graphics expose more than one)")
+    parser.add_argument("--capture-ffmpeg", metavar="PATH", help="Path to the ffmpeg binary")
+    parser.add_argument("--list-capture-devices", action="store_true",
+                        help="Print the capture devices ffmpeg can open, then exit")
+    parser.add_argument("--input-backend", metavar="NAME",
+                        help="Input path: sendinput (default), interception (kernel driver), "
+                             "kmbox (hardware HID bridge). Aliases: driver, hardware.")
+    parser.add_argument("--kmbox-host", metavar="HOST", help="KMBox Net address")
+    parser.add_argument("--kmbox-port", type=int, default=8888, metavar="PORT")
+    parser.add_argument("--focus-policy", choices=["auto", "enforce", "off"],
+                        help="Whether the client must keep the game focused (auto derives it "
+                             "from the capture backend)")
     parser.add_argument("--max-steps", type=int, default=0, help="0 runs until Ctrl+F12")
     parser.add_argument("--execution-data-path", type=Path)
     parser.add_argument("--config", type=Path,
@@ -117,8 +145,66 @@ def build_system_prompt(template, instruction, history_rounds=None):
     return template.replace("<instruction>", instruction)
 
 
+def _parse_size(text):
+    """Parse a ``WxH`` string into a tuple, rejecting anything ambiguous."""
+    if not text:
+        return None
+    try:
+        width, height = text.lower().split("x")
+        return int(width), int(height)
+    except (ValueError, AttributeError) as exc:
+        raise SystemExit(f"Expected a resolution like 1920x1080, got {text!r}") from exc
+
+
+def runtime_options(args):
+    """Translate CLI/config settings into capture and input backend arguments.
+
+    The two backend families take different keyword arguments (a capture card
+    needs a device name, Desktop Duplication needs an output index), so the
+    translation lives here rather than in the environment.
+    """
+    from lumine2_client.env.backends import CAPTURE_ALIASES, INPUT_ALIASES
+
+    capture_options = {}
+    capture_name = args.capture_backend
+    if capture_name:
+        resolved = CAPTURE_ALIASES.get(capture_name.strip().lower(), capture_name.strip().lower())
+        if resolved == "ffmpeg":
+            if args.capture_device:
+                capture_options["source"] = args.capture_device
+            capture_options["input_format"] = args.capture_input_format or "auto"
+            capture_options["framerate"] = args.capture_framerate
+            if args.capture_ffmpeg:
+                capture_options["ffmpeg"] = args.capture_ffmpeg
+        elif resolved == "dxgi":
+            capture_options["target_fps"] = args.capture_framerate
+            capture_options["device_index"] = args.capture_device_index
+        if args.capture_size:
+            capture_options["size"] = _parse_size(args.capture_size)
+        if args.capture_scale:
+            capture_options["scale"] = _parse_size(args.capture_scale)
+    elif args.capture_size or args.capture_scale:
+        raise SystemExit("--capture-size/--capture-scale need --capture-backend ffmpeg")
+
+    input_options = {}
+    input_name = args.input_backend
+    if input_name:
+        resolved = INPUT_ALIASES.get(input_name.strip().lower(), input_name.strip().lower())
+        if resolved == "kmbox":
+            if not args.kmbox_host:
+                raise SystemExit("--input-backend kmbox needs --kmbox-host <address>")
+            input_options = {"host": args.kmbox_host, "port": args.kmbox_port}
+    return capture_name, capture_options, input_name, input_options
+
+
 def run_evaluation(run_loop, argv=None):
     args = parse_args(argv)
+    if args.list_capture_devices:
+        from lumine2_client.env.backends.capture_ffmpeg import list_devices
+
+        devices = list_devices(args.capture_ffmpeg)
+        print("\n".join(devices) if devices else "ffmpeg reported no capture devices.")
+        return
     games = list_games()
     select_game(args, games)
     apply_config(args, games)
@@ -146,9 +232,15 @@ def run_evaluation(run_loop, argv=None):
             else:
                 print(f"Model ready; switch to the open game within {args.start_delay:g}s.", flush=True)
             stop.wait(args.start_delay)
+            capture_backend, capture_options, input_backend, input_options = runtime_options(args)
             game = GeneralGameEnv(obs_fps=OBS_FPS, action_fps=ACTION_FPS,
                                   monitor_index=args.monitor_index, stop_event=stop.event,
-                                  process_name=args.process_name)
+                                  process_name=args.process_name,
+                                  capture_backend=capture_backend,
+                                  capture_options=capture_options,
+                                  input_backend=input_backend,
+                                  input_options=input_options,
+                                  focus_policy=args.focus_policy)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(game, model, args, fout, system_prompt=system_prompt)

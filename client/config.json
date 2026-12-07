@@ -1,6 +1,11 @@
 {
   "default_instruction": "推进游戏主线剧情",
   "default_handoff_release_keys": ["W", "A", "S", "D"],
+  "runtime": {
+    "capture": {"backend": "wgc"},
+    "input": {"backend": "sendinput"},
+    "focus": "auto"
+  },
   "games": {
     "genshin_impact_cn": {
       "instruction": "推进游戏主线剧情，逐步探索和解锁地图",

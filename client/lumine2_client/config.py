@@ -11,8 +11,14 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
-CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity", "runtime"}
 GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile"}
+# Capture and input paths can be pinned in config.json so a deployment does not
+# depend on remembering CLI flags. Command-line flags still win.
+RUNTIME_FIELDS = {"capture", "input", "focus"}
+RUNTIME_CAPTURE_FIELDS = {"backend", "device", "input_format", "size", "scale", "framerate", "ffmpeg"}
+RUNTIME_INPUT_FIELDS = {"backend", "host", "port"}
+FOCUS_MODES = {"auto", "enforce", "off"}
 
 
 def read_config(config_path, known_games):
@@ -35,7 +41,26 @@ def read_config(config_path, known_games):
         _check_section(game_config, GAME_CONFIG_FIELDS, f"{path}: games.{name}")
         if name not in known_games:
             print(f"Warning: game {name!r} in {path} has no prompt in prompts/games/; its settings are ignored", flush=True)
+    _check_runtime(config.get("runtime"), str(path))
     return config
+
+
+def _check_runtime(runtime, where):
+    """Validate the optional runtime section that selects backends."""
+    if runtime is None:
+        return
+    _check_section(runtime, RUNTIME_FIELDS, f"{where}: runtime")
+    for section, allowed in (("capture", RUNTIME_CAPTURE_FIELDS), ("input", RUNTIME_INPUT_FIELDS)):
+        if section not in runtime:
+            continue
+        _check_section(runtime[section], allowed, f"{where}: runtime.{section}")
+        for field in sorted(allowed - {"framerate", "port"}):
+            value = runtime[section].get(field)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{where}: runtime.{section}.{field} must be a string")
+    focus = runtime.get("focus")
+    if focus is not None and focus not in FOCUS_MODES:
+        raise ValueError(f"{where}: runtime.focus must be one of {', '.join(sorted(FOCUS_MODES))}")
 
 
 def _check_section(section, allowed, where):
@@ -80,3 +105,32 @@ def apply_config(args, known_games):
     args.handoff_release_keys = game_config.get("handoff_release_keys", config["default_handoff_release_keys"])
     args.action_continuity = config.get("action_continuity", ContinuitySettings())
     args.action_profile = game_config.get("action_profile", {})
+    _apply_runtime(args, config.get("runtime", {}))
+
+
+def _apply_runtime(args, runtime):
+    """Fill backend settings from config.json; command-line flags take priority."""
+    capture = runtime.get("capture", {})
+    inputs = runtime.get("input", {})
+    if args.capture_backend is None:
+        args.capture_backend = capture.get("backend")
+    if args.capture_device is None:
+        args.capture_device = capture.get("device")
+    if args.capture_input_format in (None, "auto"):
+        args.capture_input_format = capture.get("input_format", "auto")
+    if args.capture_size is None:
+        args.capture_size = capture.get("size")
+    if args.capture_scale is None:
+        args.capture_scale = capture.get("scale")
+    if args.capture_ffmpeg is None:
+        args.capture_ffmpeg = capture.get("ffmpeg")
+    if capture.get("framerate") is not None:
+        args.capture_framerate = int(capture["framerate"])
+    if args.input_backend is None:
+        args.input_backend = inputs.get("backend")
+    if args.kmbox_host is None:
+        args.kmbox_host = inputs.get("host")
+    if inputs.get("port") is not None:
+        args.kmbox_port = int(inputs["port"])
+    if args.focus_policy is None:
+        args.focus_policy = runtime.get("focus")

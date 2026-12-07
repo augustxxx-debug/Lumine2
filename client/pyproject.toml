@@ -26,6 +26,15 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
+[project.optional-dependencies]
+# Windows-only extras. The default install still behaves exactly like upstream
+# (Windows Graphics Capture + SendInput); these add the lower-visibility paths.
+#   pip install -e ".[dxgi]"     Desktop Duplication capture
+#   pip install -e ".[driver]"   Interception kernel-driver input
+# ffmpeg capture needs no Python package - install the ffmpeg binary.
+dxgi = ["bettercam; sys_platform == 'win32'"]
+driver = ["interception-python; sys_platform == 'win32'"]
+
 [project.scripts]
 lumine2-client = "lumine2_client.run:main"
 
