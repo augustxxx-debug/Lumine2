@@ -7,6 +7,10 @@
     "focus": "auto"
   },
   "games": {
+    "jx3_cn": {
+      "instruction": "作为队友一起打秘境副本：跟随队伍、躲开地面预警、用武学助手维持输出循环",
+      "process_name": "JX3Client.exe"
+    },
     "genshin_impact_cn": {
       "instruction": "推进游戏主线剧情，逐步探索和解锁地图",
       "handoff_release_keys": ["W", "A", "S", "D"],
