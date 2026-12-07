@@ -234,3 +234,13 @@ def test_config_accepts_and_validates_runtime_section(tmp_path):
     path.write_text(json.dumps(bad_field), encoding="utf-8")
     with pytest.raises(ValueError, match="unknown settings"):
         read_config(path, known_games=[])
+
+    bad_motion = dict(good, runtime={"motion": "teleport"})
+    path.write_text(json.dumps(bad_motion), encoding="utf-8")
+    with pytest.raises(ValueError, match="runtime.motion"):
+        read_config(path, known_games=[])
+
+    bad_seed = dict(good, runtime={"motion_seed": "42"})
+    path.write_text(json.dumps(bad_seed), encoding="utf-8")
+    with pytest.raises(ValueError, match="runtime.motion_seed"):
+        read_config(path, known_games=[])

@@ -49,6 +49,11 @@ def parse_args(argv=None):
                              "kmbox (hardware HID bridge). Aliases: driver, hardware.")
     parser.add_argument("--kmbox-host", metavar="HOST", help="KMBox Net address")
     parser.add_argument("--kmbox-port", type=int, default=8888, metavar="PORT")
+    parser.add_argument("--motion", choices=["off", "human", "flick"], metavar="PROFILE",
+                        help="Pointer trajectory: off (upstream, one jump per slice), human "
+                             "(bowed, eased, jittered), flick (fast launch, long tail)")
+    parser.add_argument("--motion-seed", type=int, metavar="N",
+                        help="Seed for the motion profile, so a run can be replayed")
     parser.add_argument("--focus-policy", choices=["auto", "enforce", "off"],
                         help="Whether the client must keep the game focused (auto derives it "
                              "from the capture backend)")
@@ -240,7 +245,9 @@ def run_evaluation(run_loop, argv=None):
                                   capture_options=capture_options,
                                   input_backend=input_backend,
                                   input_options=input_options,
-                                  focus_policy=args.focus_policy)
+                                  focus_policy=args.focus_policy,
+                                  motion_profile=args.motion,
+                                  motion_seed=args.motion_seed)
             try:
                 with save_path.open("a", encoding="utf-8") as fout:
                     run_loop(game, model, args, fout, system_prompt=system_prompt)

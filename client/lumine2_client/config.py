@@ -15,10 +15,11 @@ CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity", "runtime
 GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile"}
 # Capture and input paths can be pinned in config.json so a deployment does not
 # depend on remembering CLI flags. Command-line flags still win.
-RUNTIME_FIELDS = {"capture", "input", "focus"}
+RUNTIME_FIELDS = {"capture", "input", "focus", "motion", "motion_seed"}
 RUNTIME_CAPTURE_FIELDS = {"backend", "device", "input_format", "size", "scale", "framerate", "ffmpeg"}
 RUNTIME_INPUT_FIELDS = {"backend", "host", "port"}
 FOCUS_MODES = {"auto", "enforce", "off"}
+MOTION_PROFILES = {"off", "human", "flick"}
 
 
 def read_config(config_path, known_games):
@@ -61,6 +62,12 @@ def _check_runtime(runtime, where):
     focus = runtime.get("focus")
     if focus is not None and focus not in FOCUS_MODES:
         raise ValueError(f"{where}: runtime.focus must be one of {', '.join(sorted(FOCUS_MODES))}")
+    motion = runtime.get("motion")
+    if motion is not None and motion not in MOTION_PROFILES:
+        raise ValueError(f"{where}: runtime.motion must be one of {', '.join(sorted(MOTION_PROFILES))}")
+    seed = runtime.get("motion_seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError(f"{where}: runtime.motion_seed must be an integer")
 
 
 def _check_section(section, allowed, where):
@@ -134,3 +141,7 @@ def _apply_runtime(args, runtime):
         args.kmbox_port = int(inputs["port"])
     if args.focus_policy is None:
         args.focus_policy = runtime.get("focus")
+    if args.motion is None:
+        args.motion = runtime.get("motion")
+    if args.motion_seed is None:
+        args.motion_seed = runtime.get("motion_seed")

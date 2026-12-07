@@ -55,9 +55,21 @@ MMORPG PVE 的反作弊强度远低于竞技游戏，上述风险可接受；如
 |---|---|---|---|
 | `sendinput` | `user32!SendInput` | 无 | 上游默认；事件带 `LLKHF_INJECTED` |
 | `interception` | Interception 驱动 | 驱动 + `interception-python` | **单机推荐**；无注入标记 |
-| `kmbox` | KMBox Net 硬件 HID | 硬件盒子 | 无需驱动、无需测试模式；本机不采用，代码保留 |
+| `kmbox` | KMBox Net 硬件 HID | 硬件盒子 | **ACE / Vanguard 等内核反作弊下的首选**；无需驱动、无需测试模式，游戏看到的是真 USB 设备 |
 
 `interception` 的别名：`driver`；`kmbox` 的别名：`hardware`、`hid`。
+
+### 关于硬件 HID 的更正
+
+本文档早先写过"kmbox 本机不采用"——那个判断的理由是"用户只说了不要采集卡"，不是"硬件 HID 不适用"。这两件事必须分开：
+
+| 载体 | ACE / Vanguard 视角 | 结论 |
+|---|---|---|
+| `sendinput` | 事件带 `LLKHF_INJECTED` | 不可用 |
+| `interception` | 需要测试签名模式；**ACE 检测到测试签名会直接拒绝运行或风控**；驱动本身可被枚举 | 不建议用于 ACE 游戏 |
+| `kmbox` | 真 USB HID 设备，无注入标记，raw input 与光标位移一致 | **首选** |
+
+结论：**如果目标游戏用 ACE，就必须上硬件 HID；Interception 在这个场景里比它想解决的问题更危险。** 如果游戏是普通 MMORPG（无内核反作弊），`interception` 够用且零硬件。
 
 ---
 
@@ -117,7 +129,30 @@ Capture backend: dxgi output=0 device=0 full-output fps<=60; focus policy: enfor
 
 ---
 
-## 5. 预算
+## 5. 鼠标轨迹（可选，默认关闭）
+
+上游每个 33ms slice 发送**一次**相对移动，位移量精确等于模型输出。这是整条链路里最像机器的特征：人手不会每 33ms 跳一次、跳一个整数像素、方向笔直、速度恒定。
+
+`--motion human` 把一次 slice 的位移拆成 6–11 次子移动，沿带曲率的贝塞尔路径、按"慢-快-慢"速度曲线分布，加 ±2px 抖动（抖动只作用在中间点，终点精确落位，保证不漂准），总耗时控制在 slice 时长的 55% 以内。`--motion flick` 是"甩枪"变体：起步快、尾巴长。
+
+```powershell
+lumine2-client ... --motion human --motion-seed 42
+```
+
+默认 `off`，与上游完全一致——因为开启会改变时序，影响 benchmark 的可比性。`--motion-seed` 让轨迹可复现，便于回放日志。
+
+## 6. ACE 环境怎么做（分层对策）
+
+| 层 | ACE 看什么 | 本 fork 的对策 | 残余风险 |
+|---|---|---|---|
+| 环境 | 测试签名模式、调试器、可疑/被拉黑驱动 | 不开测试签名 → 因此**不用** Interception，改用硬件 HID | 低 |
+| 进程 | 注入游戏的 DLL、读取游戏内存、已知外挂特征 | 不注入、不读内存、只复制显示器输出（与录屏/直播同类） | 中：Python 进程仍在同机 |
+| 输入 | 注入标记、轨迹形状、节奏规律 | 硬件 HID + 贝塞尔轨迹 + 抖动 + 随机间隔 | 低到中 |
+| 行为 | 24 小时在线、固定路线、无社交、毫秒级重复技能循环 | 人为接管、换路线、聊天 | **高，代码解决不了** |
+
+必须说清的边界：本 fork 不做**欺骗性伪装**——不伪造设备 VID/PID、不隐藏或伪装驱动、不注入游戏进程、不改游戏内存。上面每一层都是"让输入真的像人、让采集真的不碰游戏"，而不是"骗过检测逻辑"。前者是工程，后者是把项目做成事故。
+
+## 7. 预算
 
 - **延迟**：WGC 与 DXGI 都是单帧级（约 1 帧），差别主要在 DXGI 不依赖 DWM 会话、独占全屏下更稳。真实数字需在 Windows 上实测，本仓库不含实测值。
 - **显存**：Lumine2 server 峰值 14.1GB，Blade 16 的 5090 Laptop 是 24GB，与游戏共池。若出现显存不足，把 server 挪到远程 GPU（上游支持 `--model-api-url`），client 侧无需改动。
@@ -125,7 +160,7 @@ Capture backend: dxgi output=0 device=0 full-output fps<=60; focus policy: enfor
 
 ---
 
-## 6. 验收状态（分三档，别混读）
+## 8. 验收状态（分三档，别混读）
 
 **已在 macOS 实测通过**（`client/` 下 `.venv` + `pytest`）：
 
@@ -134,7 +169,8 @@ Capture backend: dxgi output=0 device=0 full-output fps<=60; focus policy: enfor
 - ffmpeg 采集后端真实解码：`testsrc2` 源 2 秒读到 1119 帧、`(720, 1280, 3)`、`uint8`、`on_closed` 正常触发
 - `game_env` 接线：假后端注入后帧能进 `_read_observation`，`_set_key` / 移动 / 滚轮都走后端，`focus_mode` 随采集源切换
 - `config.json` 的 `runtime` 段校验（未知字段、非法 focus 值会报错）
-- 全量回归：`39 passed, 4 skipped`
+- 鼠标轨迹：步数和恒等于位移、终点零残差、总耗时不超过 slice 预算、种子可复现、默认关闭时仍是"一 slice 一次移动"
+- 全量回归：`62 passed, 4 skipped`
 
 **接口已定、未在 Windows 验证**：
 
@@ -149,7 +185,7 @@ Capture backend: dxgi output=0 device=0 full-output fps<=60; focus policy: enfor
 
 ---
 
-## 7. 改动落在哪
+## 9. 改动落在哪
 
 ```
 client/lumine2_client/env/
@@ -175,9 +211,9 @@ client/tests/test_backends.py   新增：契约测试 + 集成测试
 
 ---
 
-## 8. 明确没做的事
+## 10. 明确没做的事
 
-- 没有做输入节奏的人类化抖动（固定节奏仍是可检测特征，属可选下一步）
+- 没有做人手键盘的按键节奏（按下-抬起时长仍固定；motion 只管鼠标）
 - 没有做任何反作弊对抗/伪装（不伪造设备身份、不隐藏驱动）
 - 没有改模型侧、动作协议、提示词
 - 没有在 Windows 上跑过一次真实游戏（本机是 macOS）

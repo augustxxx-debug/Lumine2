@@ -21,6 +21,7 @@ import numpy as np
 from lumine2_client.env.action_continuity import Observation
 from lumine2_client.env.backends import (CAPTURE_ALIASES, create_capture_backend,
                                          create_input_backend, focus_mode_for)
+from lumine2_client.env.motion import Motion, profile_named
 
 
 MOUSE_BUTTON_MAPPING = {"LMB": "left", "MMB": "middle", "RMB": "right"}
@@ -103,7 +104,8 @@ class GeneralGameEnv(gym.Env):
     def __init__(self, obs_fps=5, action_fps=30, monitor_index=1,
                  *, stop_event=None, process_name=None,
                  capture_backend=None, capture_options=None,
-                 input_backend=None, input_options=None, focus_policy=None):
+                 input_backend=None, input_options=None, focus_policy=None,
+                 motion_profile=None, motion_seed=None):
         super().__init__()
         if obs_fps <= 0 or action_fps < obs_fps:
             raise ValueError("Expected action_fps >= obs_fps > 0")
@@ -132,6 +134,7 @@ class GeneralGameEnv(gym.Env):
         self.input_options = dict(input_options or {})
         self.focus_policy = focus_policy
         self.focus_mode = "enforce"
+        self.motion = Motion(profile_named(motion_profile, motion_seed))
         self.capture: Any = None
         self.input: Any = None
         self.game_hwnd = None
@@ -174,7 +177,7 @@ class GeneralGameEnv(gym.Env):
         self.focus_mode = focus_mode_for(self.capture, self.focus_policy)
         describe = getattr(self.capture, "describe", None)
         print(f"Capture backend: {describe() if describe else self.capture.name}; "
-              f"focus policy: {self.focus_mode}", flush=True)
+              f"focus policy: {self.focus_mode}; {self.motion.describe()}", flush=True)
         self.capture.start(self._store_frame, self._capture_closed)
 
     def _capture_closed(self):
@@ -493,9 +496,7 @@ class GeneralGameEnv(gym.Env):
         x, y, wheel = mouse
         self._check_realtime_input()
         if x or y:
-            result = self.input.move_mouse(x, y)
-            if result is False or result is None:
-                raise RuntimeError("Input mouse movement failed")
+            self._move_like_a_hand(x, y)
         if wheel:
             self._check_realtime_input()
             result = self.input.scroll(clicks=int(wheel))
@@ -506,6 +507,28 @@ class GeneralGameEnv(gym.Env):
         deadline = (started + self.action_duration
                     + self._focus_wait_seconds - focus_wait_before)
         self._wait(deadline - time.monotonic())
+
+    def _move_like_a_hand(self, dx, dy):
+        """Emit one slice's displacement, optionally as a human trajectory.
+
+        With the motion profile off this is the upstream behaviour: a single
+        relative move. With a profile on, the displacement is spread over a few
+        sub-moves inside the slice's time budget, which is what keeps the raw
+        input stream from looking like a step function sampled at a fixed rate.
+        """
+        steps = self.motion.plan(dx, dy, self.action_duration)
+        if not steps:
+            result = self.input.move_mouse(dx, dy)
+            if result is False or result is None:
+                raise RuntimeError("Input mouse movement failed")
+            return
+        for step_x, step_y, delay in steps:
+            result = self.input.move_mouse(step_x, step_y)
+            if result is False or result is None:
+                raise RuntimeError("Input mouse movement failed")
+            if delay > 0:
+                time.sleep(delay)
+            self._check_realtime_input()
 
     def _release_keys(self, keys):
         failures = {}
